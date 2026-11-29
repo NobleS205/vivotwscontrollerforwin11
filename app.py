@@ -1,10 +1,12 @@
 """
-耳机控制台（Windows）启动入口 —— vivo / iQOO + 华为 / HONOR 双品牌。
+耳机控制台（Windows）启动入口 —— vivo / iQOO + 华为 / HONOR +
+OPPO / 一加 / realme 三品牌。
 
 用法：
     python app.py                 # 托盘常驻；自动识别已连接的耳机，否则弹面板
     python app.py --demo          # vivo 演示模式（无需耳机、无需 Windows）
     python app.py --demo=huawei   # 华为 FreeBuds Pro 5 演示模式
+    python app.py --demo=oppo     # OPPO Enco X4 演示模式
 
 热键：
     Ctrl + Alt + V           唤出 / 收起浮窗
@@ -35,9 +37,10 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from appmeta import APP_NAME, APP_VERSION
 from pods.autoconnect import AutoConnectManager
-from pods.detect import HUAWEI, VIVO, is_supported_device
+from pods.detect import HUAWEI, OPPO, VIVO, is_supported_device
 from pods.hub import DeviceInfo, PodsHub
 from ui import keepalive
+from ui import autostart
 from ui.ccwatch import ControlCenterWatcher
 from ui.flyout import FlyoutWindow
 from ui.hotkey import HotkeyManager, IS_WINDOWS
@@ -83,6 +86,13 @@ class VivoPodsApp:
         self.settings = QSettings(
             QSettings.IniFormat, QSettings.UserScope, SETTINGS_ORG, SETTINGS_APP
         )
+
+        # ---- 开机自启（v3.38）----
+        # 由开机自启拉起时静默进托盘：开机那一刻蓝牙服务常常还没就绪，
+        # 弹出来只会是一片「未发现设备」，显得像坏了。
+        self.boot_launch = autostart.launched_at_boot(argv)
+        self._boot_shown = False  # 开机后第一次自动接管不弹面板
+        self._repair_autostart()
 
         # 多品牌统一控制器：内部按型号路由到 vivo 私有协议 / 华为上游驱动
         self.ctrl = PodsHub()
@@ -178,6 +188,26 @@ class VivoPodsApp:
 
         if "--restarted" in argv:
             QTimer.singleShot(2500, self._notify_restarted)
+
+    # ------------------------------------------------------------------ #
+    # 开机自启自检（v3.38）
+    # ------------------------------------------------------------------ #
+    def _repair_autostart(self) -> None:
+        """已经开了自启、但登记的命令过期 / 被禁用时，启动时顺手修掉。
+
+        只管「用户本来就开过」的情况：没开过就什么都不做，不替用户做主。
+        典型场景是换了安装目录（旧路径残留）或被「任务管理器 → 启动」关掉过
+        （StartupApproved 里的禁用标记），这两种都会让勾选看着还在、实际不启动。
+        """
+        try:
+            changed, detail = autostart.repair()
+        except Exception as exc:
+            keepalive.log_runtime(f"开机自启自检异常：{exc}")
+            return
+        # 每次启动都留一行（含「未开启」）：以后用户再说「没自启」，
+        # 直接看 runtime.log 就知道是没登记、指错路，还是被系统禁用了。
+        keepalive.log_runtime(f"开机自启：{detail}"
+                              f"{'（已修复）' if changed else ''}")
 
     # ------------------------------------------------------------------ #
     # 桌面快捷方式（v3.33）
@@ -335,7 +365,12 @@ class VivoPodsApp:
                 demo_vendor = VIVO
             elif arg.startswith("--demo="):
                 value = arg.split("=", 1)[1].strip().lower()
-                demo_vendor = HUAWEI if value in ("huawei", "hw", "honor") else VIVO
+                if value in ("huawei", "hw", "honor"):
+                    demo_vendor = HUAWEI
+                elif value in ("oppo", "enco", "oneplus", "realme"):
+                    demo_vendor = OPPO
+                else:
+                    demo_vendor = VIVO
 
         if demo_vendor:
             self.ctrl.connect_demo(demo_vendor)
@@ -356,9 +391,14 @@ class VivoPodsApp:
         if last_mac and last_name and is_supported_device(last_name):
             self.ctrl.connect_device(
                 DeviceInfo(last_name, last_mac, vendor=last_vendor))
-        else:
-            # 首次启动 / 记忆里的设备已不在支持列表：展示浮窗引导连接
-            self.flyout.show_flyout()
+            return
+        if self.boot_launch:
+            # 开机自启：静默待在托盘里等耳机连上（自动识别每 3 秒扫一次），
+            # 不抢焦点弹面板。
+            self._auto_log("开机自启：未记忆设备，静默驻留托盘")
+            return
+        # 首次启动 / 记忆里的设备已不在支持列表：展示浮窗引导连接
+        self.flyout.show_flyout()
 
     # ------------------------------------------------------------------ #
     # 自动识别回调
@@ -374,6 +414,11 @@ class VivoPodsApp:
             self._auto_log(f"忽略未支持设备：{getattr(info, 'name', '?')}（不弹窗）")
             return
         self._auto_log(f"自动接管：{info.name}（{info.vendor or '未知品牌'}）")
+        if self.boot_launch and not self._boot_shown:
+            # 开机那次不弹：用户刚登录，面板自己冒出来会被当成弹窗骚扰
+            self._boot_shown = True
+            self._auto_log("开机自启：自动接管成功，不弹面板")
+            return
         if self.auto.auto_show:
             self.flyout.show_flyout(source="auto")
 
@@ -435,6 +480,8 @@ class VivoPodsApp:
         try:
             if getattr(info, "vendor", "") == HUAWEI:
                 from huawei.huawei_models import display_name
+            elif getattr(info, "vendor", "") == OPPO:
+                from oppo.oppo_models import display_name
             else:
                 from vivo.vivo_models import display_name
             return display_name(info.name)

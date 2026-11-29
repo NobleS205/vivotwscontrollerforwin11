@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import queue
 import threading
-from typing import Optional
 
 from . import oppo_protocol as op
+from .oppo_models import adaptive_leaf, noise_levels
 from .transport import Transport
 
 
@@ -24,7 +24,13 @@ class DemoTransport(Transport):
         self._connected = False
         self._lock = threading.Lock()
         # 模拟状态
-        self._noise = op.NOISE_ANC
+        # 演示按型号表决定是否展示多档：X / Free4 / Air4·5 Pro 落在「深度」，
+        # 表外的型号（其余 Air / 一加 / realme）仍只回顶层「降噪」，免得
+        # 演示出真实耳机没有的档位菜单。
+        self._levels = noise_levels(name)
+        #: 演示也照真机来：Air4 Pro 这类没有 11 的型号，发 11 会落到通透
+        self._adaptive_leaf = adaptive_leaf(name)
+        self._noise = (op.NOISE_LEVEL_DEEP if self._levels else op.NOISE_ANC)
         self._spatial = 0
         self._game = False
         self._eq = 0
@@ -60,6 +66,12 @@ class DemoTransport(Transport):
             return b""
 
     # ------------------------------------------------------------------ #
+    def _noise_mask_bytes(self) -> bytes:
+        """`[00][01][01][掩码…]`：index > 7 时用两字节（自适应 = 11）。"""
+        idx = int(self._noise)
+        return bytes([0x00, 0x01, 0x01]) + (1 << idx).to_bytes(
+            idx // 8 + 1, "little")
+
     def _reply(self, cmd: int, seq: int, payload: bytes) -> None:
         self._rx.put(op.frame(cmd | 0x8000, seq, payload))
 
@@ -92,16 +104,23 @@ class DemoTransport(Transport):
         elif cmd == op.CMD_WEAR:
             self._reply(cmd, fr.seq, bytes([0x00, 0x02, 0x01, 0x07, 0x02, 0x07]))
         elif cmd == op.CMD_NOISE_GET:
-            self._reply(cmd, fr.seq, bytes([
-                0x00, 0x01, 0x01, 1 << self._noise]))
+            self._reply(cmd, fr.seq, self._noise_mask_bytes())
         elif cmd == op.CMD_NOISE_SET:
             mask = int.from_bytes(fr.payload[2:], "little") \
                 if len(fr.payload) > 2 else 0
             if mask:
-                self._noise = (mask & -mask).bit_length() - 1
+                idx = (mask & -mask).bit_length() - 1
+                # 单档型号不认子档：回落到顶层「降噪」
+                if op.is_level_index(idx) and not self._levels:
+                    idx = op.NOISE_ANC
+                # 真机复刻：模式树里没有 11 的型号（Air4 Pro 等）收到 11 时
+                # 不报错，会落到通透叶子 —— 这就是「切自适应变成通透」的来源。
+                if (idx == op.NOISE_LEVEL_ADAPTIVE
+                        and self._adaptive_leaf != op.NOISE_LEVEL_ADAPTIVE):
+                    idx = op.NOISE_LEVEL_TRANSPARENT
+                self._noise = idx
             self._reply(cmd, fr.seq, b"\x00")
-            self._push(0x810C, bytes([
-                0x00, 0x01, 0x01, 1 << self._noise]))
+            self._push(0x810C, self._noise_mask_bytes())
         elif cmd == op.CMD_SPATIAL_GET:
             self._reply(cmd, fr.seq, bytes([0x00, self._spatial]))
         elif cmd == op.CMD_SPATIAL_SET:

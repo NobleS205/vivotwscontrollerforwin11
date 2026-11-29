@@ -28,11 +28,20 @@ from PySide6.QtCore import QObject, Signal
 from . import oppo_protocol as op
 from . import oppo_features as of
 from .demo_transport import DemoTransport
-from .oppo_models import display_name, find_model, is_family_name
+from .oppo_models import (adaptive_leaf, display_name, find_model,
+                          has_adaptive_hint, is_family_name, noise_levels)
 from .transport import OppoRfcommTransport, Transport, list_paired_devices
 from vivo import bt_local
 
 UNKNOWN = -1
+
+#: 档位展示顺序（弱→强→自适应），用于排序 / 补档
+_LEVEL_ORDER = tuple(k for k, _ in op.NOISE_LEVEL_ORDER)
+
+
+def _sort_levels(levels) -> tuple:
+    s = set(levels)
+    return tuple(k for k in _LEVEL_ORDER if k in s)
 
 #: 音效预设（OPPO 官方 App 的「大师调音」；不同型号子集不同）
 EQ_PRESETS = [
@@ -56,6 +65,7 @@ class EarbudController(QObject):
     status = Signal(str)
     battery = Signal(int, bool, int, bool, int, bool)
     noise_mode = Signal(int)                  # 0 降噪 / 1 关闭 / 2 通透
+    noise_level = Signal(int)                 # 降噪强度档位 index（-1 = 无分档信息）
     spatial = Signal(int)
     game_mode = Signal(int)
     eq_mode = Signal(int)
@@ -86,6 +96,17 @@ class EarbudController(QObject):
         self._spatial_seen = False
         self._spatial_v2 = True
         self._want_spatial = False
+        # v3.45：降噪强度。`_levels` 是这只耳机可选的档位（弱→强），
+        # 空 = 只有单档 / 未知；型号表与回包两路都会往里补。
+        self._levels: tuple = ()
+        self._level = UNKNOWN
+        self._noise_mode = UNKNOWN
+        # v3.53：「自适应」在菜单里统一叫 11，但真机认的叶子不一定是 11
+        # （Air4 Pro 是 7）。`_adaptive_leaf` 就是实际要下发的那个 index。
+        self._adaptive_leaf: int = op.NOISE_LEVEL_ADAPTIVE
+        self._adaptive_hint_fixed = False
+        #: 刚下发过「自适应」时的观察窗口：(截止时间, 下发的叶子)
+        self._pending_adaptive: Optional[tuple] = None
 
     # ------------------------------------------------------------------ #
     # 设备发现
@@ -126,6 +147,7 @@ class EarbudController(QObject):
         self.battery.emit(UNKNOWN, False, UNKNOWN, False, UNKNOWN, False)
         self.spatial.emit(UNKNOWN)
         self.game_mode.emit(UNKNOWN)
+        self.noise_level.emit(UNKNOWN)
         self.multipoint.emit([])
 
     def _start(self, transport: Transport, device: DeviceInfo) -> None:
@@ -140,6 +162,12 @@ class EarbudController(QObject):
         self._spatial_seen = False
         self._spatial_v2 = True
         self._want_spatial = False
+        self._levels = _sort_levels(noise_levels(device.name))
+        self._level = UNKNOWN
+        self._noise_mode = UNKNOWN
+        self._adaptive_leaf = adaptive_leaf(device.name)
+        self._adaptive_hint_fixed = has_adaptive_hint(device.name)
+        self._pending_adaptive = None
         self.status.emit("连接中…")
         self._thread = threading.Thread(target=self._run, name="oppo-earbud",
                                         daemon=True)
@@ -295,7 +323,39 @@ class EarbudController(QObject):
         if raw is not None and raw not in (0, 3):
             self._grant(of.NOISE)
         if mode is not None:
+            self._noise_mode = int(mode)
             self.noise_mode.emit(int(mode))
+            self._maybe_heal_adaptive(int(mode))
+            # 耳机确认落在 11 上 → 这次「自适应」是大成功，撤掉观察窗口，
+            # 免得用户紧接着手动切通透时被误判成「发错叶子」。
+            if int(mode) == 0 and raw == op.NOISE_LEVEL_ADAPTIVE:
+                self._pending_adaptive = None
+        # v3.53：型号表没写过叶子的型号，按回包自学「自适应」到底是 7 还是 11。
+        if (not self._adaptive_hint_fixed
+                and raw in (op.NOISE_LEVEL_SMART, op.NOISE_LEVEL_ADAPTIVE)
+                and int(raw) != self._adaptive_leaf):
+            self._adaptive_leaf = int(raw)
+            self.log.emit(f"自适应叶子按回包修正为 index {raw}")
+        # v3.45：耳机报出子档（4/5/6/7/11…）即视为支持分档 —— 型号表没收录
+        # 也能用上；表里只给了部分档位（X 初代两档）时按回包补齐。
+        level = op.level_of(raw)
+        if level is not None:
+            if not self._levels:
+                self._levels = _LEVEL_ORDER
+            elif level not in self._levels:
+                self._levels = _sort_levels(self._levels + (level,))
+            self.log.emit(f"降噪档位：index={raw} → {level}（可选 {self._levels}）")
+            self._level = level
+            self.noise_level.emit(int(level))
+        elif raw is not None:
+            # 只报顶层节点（1 降噪 / 2 通透 / 0 关闭）→ 没有分档信息
+            self._level = UNKNOWN
+            self.noise_level.emit(UNKNOWN)
+
+    #: 当前可选档位（弱→强）；单档 / 未确认时为空
+    @property
+    def noise_levels(self) -> tuple:
+        return self._levels
 
     def _handle_switches(self, payload: bytes) -> None:
         values = op.parse_switch_values(payload)
@@ -334,8 +394,56 @@ class EarbudController(QObject):
             self.error.emit(f"发送失败：{exc}")
 
     def set_noise(self, mode: int) -> None:
+        # 用户明确改了出声模式（关闭 / 通透），之前「自适应」的观察窗口作废
+        self._pending_adaptive = None
         self._send(op.cmd_noise_set(int(mode)))
         # 立刻回读一次：写入是否生效由耳机自己回答，不靠界面猜
+        self._send(op.cmd_noise_get())
+
+    def set_noise_level(self, index: int) -> None:
+        """下发具体强度档位（4 深度 / 5 中度 / 6 轻度 / 11 自适应）。
+
+        若当前不在「降噪」模式，先切回降噪再点档位 —— 子档是降噪节点的
+        孩子，在通透/关闭状态下单独点亮子节点，部分型号会忽略。
+
+        v3.53：菜单码 11 只是「自适应」的界面编号，真机认的叶子可能是 7
+        （Air4 Pro 这类没有 11 的型号）。下发前过一遍 `_adaptive_leaf`。
+        """
+        want = int(index)
+        leaf = int(self._adaptive_leaf) if want == op.NOISE_LEVEL_ADAPTIVE else want
+        if self._noise_mode != 0:
+            self._send(op.cmd_noise_set(0))
+        if leaf != want:
+            self.log.emit(f"档位下发：自适应 → index {leaf}"
+                          f"（本机模式树里没有 {want}）")
+        self._send(op.cmd_noise_set_level(leaf))
+        # 只有在「猜着发」的时候才留观察窗口：型号表已明确叶子的，不用兜底。
+        if want == op.NOISE_LEVEL_ADAPTIVE and leaf == op.NOISE_LEVEL_ADAPTIVE:
+            self._pending_adaptive = (time.monotonic() + 2.0, leaf)
+        else:
+            self._pending_adaptive = None
+        self._send(op.cmd_noise_get())
+
+    def _maybe_heal_adaptive(self, mode: int) -> None:
+        """发完「自适应」却回读成通透 → 说明这只耳机不认 11，改用 7 重试一次。
+
+        真机现象（Enco Air4 Pro）：下发 index 11（掩码 `00 08`）后，耳机不报错，
+        但会落到通透档，听感上就是「切自适应把降噪关了」。它的模式树只有
+        3/4/5/6/7/8，智能动态 = 7。这里做一次性纠错，避免用户得自己再点一遍。
+        """
+        pend = self._pending_adaptive
+        if pend is None:
+            return
+        deadline, leaf = pend
+        if time.monotonic() > deadline:
+            self._pending_adaptive = None
+            return
+        if int(mode) != 2 or int(leaf) != op.NOISE_LEVEL_ADAPTIVE:
+            return
+        self._pending_adaptive = None
+        self._adaptive_leaf = op.NOISE_LEVEL_SMART
+        self.log.emit("自适应被回读成通透：本机认的是 index 7，改用 7 重试")
+        self._send(op.cmd_noise_set_level(op.NOISE_LEVEL_SMART))
         self._send(op.cmd_noise_get())
 
     def set_spatial(self, on: bool) -> None:

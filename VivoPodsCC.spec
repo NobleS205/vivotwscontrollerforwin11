@@ -17,6 +17,8 @@ v3.17（并入华为）关键点：
   `huawei/vendor` 加进 pathex 并显式 collect_submodules("openfreebuds")，
   否则 EXE 启动后一选华为耳机就 ImportError。
 - `pods/` 是新增的多品牌统一控制层，同样整包收集。
+- v3.37 起新增 `oppo/`（OPPO / 一加 / realme），同样整包收集：它由
+  hub 懒加载，显式 collect 可避免个别 PyInstaller 版本漏收。
 """
 
 import os
@@ -33,6 +35,7 @@ hiddenimports = (
     # 项目自身的包（pods 为 v3.17 新增）
     collect_submodules("vivo")
     + collect_submodules("huawei")
+    + collect_submodules("oppo")      # v3.37：OPPO / 一加 / realme
     + collect_submodules("pods")
     + collect_submodules("ui")
     # vendored 上游驱动：只在运行时经 sys.path 注入，静态分析看不见
@@ -71,6 +74,10 @@ a = Analysis(
     binaries=[],
     datas=[("assets/pods.png", "assets"),
            ("assets/freeclip2.png", "assets"),
+           ("assets/oppo_enco_x4.png", "assets"),
+           ("assets/freebuds5pro.png", "assets"),
+           ("assets/vivo_tws5.png", "assets"),
+           ("assets/vivo_tws5_light.png", "assets"),
            ("assets/app_icon.png", "assets"),
            ("assets/app_icon_light.png", "assets"),
            ("assets/app.ico", "assets")],

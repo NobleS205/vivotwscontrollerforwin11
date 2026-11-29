@@ -55,6 +55,62 @@ NOISE_OFF = 0
 NOISE_ANC = 1
 NOISE_TRANSPARENCY = 2
 
+# ---- 降噪强度子档（v3.45）----
+# 0/1/2 是顶层节点；4 起是「降噪」节点自己的子档：
+#   4 深度 / 5 中度 / 6 轻度 / 7 智能 / 11 自适应（12/13/14 是自适应的环境子档）
+# 这套编号来自耳机型号配置里的模式树，**不是全局固定语义**，所以只有
+# 「型号表明确支持」或「耳机亲口回报过子档」时才放开多档 UI（见
+# `oppo_models.MULTI_LEVEL_MODELS` 与 `EarbudController` 的动态发现）。
+NOISE_LEVEL_DEEP = 4
+NOISE_LEVEL_MID = 5
+NOISE_LEVEL_LIGHT = 6
+NOISE_LEVEL_SMART = 7
+NOISE_LEVEL_ADAPTIVE = 11
+
+#: 「通透」在降噪模式树里的**叶子**（父级是 2；手机端读回时看到的也是 8）
+NOISE_LEVEL_TRANSPARENT = 8
+
+#: 多档菜单的展示顺序（由弱到强，自动类放最后）
+NOISE_LEVEL_ORDER = (
+    (NOISE_LEVEL_LIGHT, "轻度"),
+    (NOISE_LEVEL_MID, "中度"),
+    (NOISE_LEVEL_DEEP, "深度"),
+    (NOISE_LEVEL_ADAPTIVE, "自适应"),
+)
+
+#: 「自动」这一类：7 智能 / 11 自适应 / 12–14 自适应环境子档。
+#: 菜单里合并成一项「自适应」，勾选条件就是落在这个集合里。
+ADAPTIVE_INDEXES = frozenset({NOISE_LEVEL_SMART, NOISE_LEVEL_ADAPTIVE,
+                              12, 13, 14})
+
+#: 所有带「强度含义」的 index（用于判断耳机是否真的支持分档）
+LEVEL_INDEXES = frozenset({NOISE_LEVEL_DEEP, NOISE_LEVEL_MID,
+                           NOISE_LEVEL_LIGHT}) | ADAPTIVE_INDEXES
+
+
+def is_level_index(index) -> bool:
+    """上报的 index 是否是强度子档（4/5/6/7/11/12/13/14）。"""
+    try:
+        return int(index) in LEVEL_INDEXES
+    except (TypeError, ValueError):
+        return False
+
+
+def level_of(index) -> Optional[int]:
+    """把上报 index 归一成菜单档位：4/5/6 原样，自动类统一成 11。
+
+    单档型号（只报 1）返回 None —— UI 据此不显示小角。
+    """
+    try:
+        i = int(index)
+    except (TypeError, ValueError):
+        return None
+    if i in (NOISE_LEVEL_DEEP, NOISE_LEVEL_MID, NOISE_LEVEL_LIGHT):
+        return i
+    if i in ADAPTIVE_INDEXES:
+        return NOISE_LEVEL_ADAPTIVE
+    return None
+
 #: 功能开关 ID
 SWITCH_WEAR_DETECT = 4
 SWITCH_GAME = 6
@@ -243,6 +299,18 @@ def cmd_noise_set(ui_mode: int) -> bytes:
     mask_len = index // 8 + 1
     mask = (1 << index).to_bytes(mask_len, "little")
     # [01][01][掩码…]
+    return frame(CMD_NOISE_SET, 0x05, bytes([0x01, 0x01]) + mask)
+
+
+def cmd_noise_set_level(index: int) -> bytes:
+    """下发**具体强度子档**（4 深度 / 5 中度 / 6 轻度 / 11 自适应）。
+
+    与 `cmd_noise_set` 的区别：那个只写顶层节点（bit1 降噪），由耳机自己
+    挑档位；这个直接点到子节点，掩码按位图展开，index > 7 时自动用两字节。
+    """
+    idx = max(0, int(index))
+    mask_len = idx // 8 + 1
+    mask = (1 << idx).to_bytes(mask_len, "little")
     return frame(CMD_NOISE_SET, 0x05, bytes([0x01, 0x01]) + mask)
 
 
